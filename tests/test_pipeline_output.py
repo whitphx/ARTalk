@@ -10,7 +10,11 @@ from unittest import mock
 import numpy as np
 
 from artalk import realtime_pipeline
-from artalk.realtime_pipeline import AUDIO_SAMPLES_PER_VIDEO_FRAME, ARTalkPipeline
+from artalk.realtime_pipeline import (
+    AUDIO_SAMPLES_PER_VIDEO_FRAME,
+    ARTalkPipeline,
+    SilentMouthGate,
+)
 from artalk.streaming import CausalSavgolSmoother
 from tests.test_blink_injector import RecordingRenderer, StubStreamer, fake_flame
 
@@ -133,6 +137,39 @@ class DiscardInFlightTest(unittest.TestCase):
             self.assertGreater(pipeline.output_buffer_snapshot()["video_queue_depth"], 0)
         finally:
             pipeline.stop()
+
+
+class MouthGateTest(unittest.TestCase):
+    def speech_chunk_mouth_motion(self, **kwargs):
+        """Mouth-dim velocity of the first speech chunk after idle filler,
+        when the chunk's last item happens to be a quiet one."""
+        pipeline = make_pipeline(**kwargs)
+        pipeline._video_queue_high_water = 1 << 30
+        renderer = pipeline._renderer
+        renderer.frames.clear()
+        gen = np.random.default_rng(0)
+        items = CHUNK_SAMPLES // 320
+        silence = np.zeros(320, np.int16)
+        try:
+            with pipeline.metrics_context():
+                for i in range(3 * items):
+                    pipeline._process_sample_chunk(silence, i * 0.02, is_filler=True)
+                for i in range(items):
+                    level = 0 if i == items - 1 else 3000
+                    samples = (level * gen.standard_normal(320)).astype(np.int16)
+                    pipeline._process_sample_chunk(samples, 10.0 + i * 0.02)
+                for i in range(items):
+                    pipeline._process_sample_chunk(silence, 20.0 + i * 0.02, is_filler=True)
+            mouth = np.concatenate(renderer.frames)[:, list(SilentMouthGate.MOUTH_DIMS)]
+        finally:
+            pipeline.stop()
+        speech = mouth[3 * FRAMES_PER_CHUNK : 4 * FRAMES_PER_CHUNK]
+        return np.abs(np.diff(speech, axis=0)).mean()
+
+    def test_speech_chunk_ending_on_a_quiet_item_keeps_its_mouth_motion(self):
+        gated = self.speech_chunk_mouth_motion()
+        ungated = self.speech_chunk_mouth_motion(silence_mouth_gate=False)
+        self.assertGreater(gated, 0.8 * ungated)
 
 
 if __name__ == "__main__":

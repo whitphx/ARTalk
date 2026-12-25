@@ -2305,16 +2305,29 @@ class ARTalkPipeline:
         samples_t = torch.from_numpy(
             samples_int16.astype(np.float32) / 32768.0
         ).to(self._device)
-        buf_before = self._streamer._audio_buffer.shape[0]
+        buffered_t = self._streamer._audio_buffer
+        buf_before = buffered_t.shape[0]
         streamer_t0 = time.perf_counter()
         with torch.profiler.record_function("artalk.streamer_feed"):
             motion = self._streamer.feed(samples_t)
-        if self._mouth_gate is not None:
+        if self._mouth_gate is not None and motion.shape[0]:
+            # Silence is judged on the audio each emitted chunk was decoded
+            # from, not on the item that completed it: that item can be a
+            # quiet instant inside speech, which would freeze the whole chunk.
+            chunk_frames = self._streamer.frames_per_chunk
+            fed_t = torch.cat([buffered_t.to(samples_t.dtype), samples_t])
+            chunk_audio = fed_t[: motion.shape[0] * AUDIO_SAMPLES_PER_VIDEO_FRAME].split(
+                chunk_frames * AUDIO_SAMPLES_PER_VIDEO_FRAME
+            )
             # A flush-padded chunk reads as silence but its published frames
             # are the buffered speech tail, so it never engages the gate.
-            rms = float(np.sqrt(np.mean((samples_int16.astype(np.float32) / 32768.0) ** 2)))
-            silent = rms < 0.005 and turn_end_frames is None
-            motion = self._mouth_gate.process(motion, silent)
+            motion = torch.cat([
+                self._mouth_gate.process(
+                    chunk,
+                    turn_end_frames is None and float(audio.square().mean().sqrt()) < 0.005,
+                )
+                for chunk, audio in zip(motion.split(chunk_frames), chunk_audio)
+            ])
         streamer_elapsed_s = time.perf_counter() - streamer_t0
         if turn_end_frames is not None:
             motion = motion[:turn_end_frames]
